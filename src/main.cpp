@@ -343,7 +343,7 @@ int applyPreset(const std::wstring& name, const wchar_t* outPath) {
 }
 
 // drive runs the driver headless for a while with the lights on, logging
-// every tick: -drive <seconds> <log> <rrggbb> [fan duty] [abandon].
+// every tick: -drive <seconds> <log> <rrggbb> [fan duty|-1] [abandon|leds=N].
 // "abandon" stops without handing back, as a crash would, to check the
 // controller takes over again by itself.
 int drive(int argc, wchar_t** argv) {
@@ -353,6 +353,8 @@ int drive(int argc, wchar_t** argv) {
     unsigned rgb = wcstoul(argv[4], nullptr, 16);
     int fan = argc >= 6 ? _wtoi(argv[5]) : -1;
     bool abandon = argc >= 7 && _wcsicmp(argv[6], L"abandon") == 0;
+    // "leds=N": light only the first N LEDs (29 is the pump head alone).
+    int leds = argc >= 7 && wcsncmp(argv[6], L"leds=", 5) == 0 ? _wtoi(argv[6] + 5) : -1;
     const auto t0 = GetTickCount64();
     {
         cooler::Driver d({}, [f, t0](const std::string& line) {
@@ -360,6 +362,7 @@ int drive(int argc, wchar_t** argv) {
             fflush(f);
         });
         d.SetTestFanDuty(fan);
+        d.SetTestLeds(leds);
         cooler::Lights l;
         l.on = true;
         l.r = (rgb >> 16) & 0xff;

@@ -54,7 +54,8 @@ runs the protocol tests. The tests also build anywhere:
 
 `cooler.exe -dump <file>` reads everything once (raw endpoints included).
 `cooler.exe -apply <preset> <file>` saves a preset with no window.
-`cooler.exe -drive <seconds> <log> <rrggbb> [fan%] [abandon]` runs the
-lights and curves headless for a while, logging every tick.
+`cooler.exe -drive <seconds> <log> <rrggbb> [fan%|-1] [abandon|leds=N]` runs the
+lights and curves headless for a while, logging every tick; `leds=37`
+lights only the pump head (29) and the first fan (8).
 `cooler.exe -test <seconds>` opens a window that never takes the
 foreground, no tray, and closes itself (settings from `COOLER_DIR`).

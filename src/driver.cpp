@@ -65,6 +65,12 @@ void Driver::SetTestFanDuty(int duty) {
     testFanDuty_ = duty;
 }
 
+void Driver::SetTestLeds(int n) {
+    std::lock_guard<std::mutex> lk(mu_);
+    testLeds_ = n;
+    lightsChanged_ = true;
+}
+
 void Driver::Abandon() {
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -202,11 +208,12 @@ void Driver::stop() {
 
 bool Driver::tick(bool colour) {
     Lights l;
-    int testDuty;
+    int testDuty, testLeds;
     {
         std::lock_guard<std::mutex> lk(mu_);
         l = lights_;
         testDuty = testFanDuty_;
+        testLeds = testLeds_;
     }
     auto temps = link_->ReadEndpoint(ep::kTemps);
     auto speeds = link_->ReadEndpoint(ep::kSpeeds);
@@ -231,7 +238,9 @@ bool Driver::tick(bool colour) {
     bool ok = link_->WriteEndpointBlind(ep::kSpeedsNow, EncodeSpeedsNow(duties));
     std::string err = ok ? "" : "speeds: " + link_->Error();
     if (ok && colour) {
-        ok = link_->WriteEndpointBlind(ep::kColours, ColourFrame(l.r, l.g, l.b, l.brightness));
+        Bytes frame = ColourFrame(l.r, l.g, l.b, l.brightness, testLeds >= 0 ? std::min(testLeds, kMaxLeds) : kMaxLeds);
+        frame.resize(size_t(kMaxLeds) * 3, 0);  // the rest dark
+        ok = link_->WriteEndpointBlind(ep::kColours, frame);
         if (!ok) err = "colour: " + link_->Error();
     }
     if (!temps) ok = false, err = "temperature: " + link_->Error();

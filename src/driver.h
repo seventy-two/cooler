@@ -54,6 +54,9 @@ public:
     void Reconnect();
     // For tests: hold every fan at this duty instead of its curve (-1: off).
     void SetTestFanDuty(int duty);
+    // For tests: light only the first n LEDs (the pump's, then a fan's);
+    // -1 lights them all.
+    void SetTestLeds(int n);
     // For tests: stop without handing back, as if cooler had crashed.
     void Abandon();
 
@@ -81,6 +84,7 @@ private:
     Lights lights_;
     bool lightsChanged_ = false;
     int testFanDuty_ = -1;
+    int testLeds_ = -1;
     std::deque<Job> jobs_;
     DriveStatus status_;
 
