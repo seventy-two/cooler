@@ -517,7 +517,10 @@ void App::drawPresets(float width) {
     ImGui::PushFont(small_);
     ImGui::AlignTextToFramePadding();
     ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + std::max(100.0f, width - ImGui::GetCursorPosX()));
-    if (hovered) ImGui::TextColored(p.muted, "%s", hovered->about);
+    // Always end the row with an item, even an empty one: a SameLine with
+    // nothing after it pulls the gap below onto this line, so the graphs
+    // jumped up and down as the mouse came and went.
+    ImGui::TextColored(p.muted, "%s", hovered ? hovered->about : "");
     ImGui::PopTextWrapPos();
     ImGui::PopFont();
 }
