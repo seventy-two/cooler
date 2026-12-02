@@ -108,6 +108,30 @@ int main() {
         Curve c{0, {{30, 20}, {40, 60}, {50, 100}}};
         CHECK(DutyAt(c, 20) == 20 && DutyAt(c, 35) == 40 && DutyAt(c, 45) == 80 && DutyAt(c, 70) == 100);
     }
+    // Software mode: LED counts, speeds now, colour frames, duties.
+    {
+        Bytes leds{3, 0x02, 0, 29, 0, 0x03, 0, 0, 0, 0x02, 0, 34, 0};
+        auto n = ParseLedCounts(leds);
+        CHECK(n.size() == 3 && n[0] == 29 && n[1] == 0 && n[2] == 34);
+        auto sp = EncodeSpeedsNow({{0, 66}, {2, 44}, {4, 140}});
+        CHECK(sp == Bytes({3, 0, 0, 66, 0, 2, 0, 44, 0, 4, 0, 100, 0}));
+        auto f = ColourFrame(255, 128, 0, 50, 2);
+        CHECK(f == Bytes({128, 64, 0, 128, 64, 0}));
+        CHECK(ColourFrame(1, 2, 3, 100).size() == size_t(kMaxLeds) * 3);
+        auto pk = WritePackets(ep::kColours.type, ColourFrame(9, 9, 9, 100));
+        CHECK(pk.size() == 8 && pk[0][1] == 0x06 && pk[1][1] == 0x07);
+        CHECK(pk[0][3] == ((kMaxLeds * 3 + 2) & 0xff) && pk[0][4] == ((kMaxLeds * 3 + 2) >> 8) && pk[0][7] == 0x12);
+        Curve c{0, {{30, 20}, {40, 60}, {50, 100}}};
+        CHECK(SoftwareDuty(kModeCurve, 0, &c, 35.0, false) == 40);
+        CHECK(SoftwareDuty(kModeCurve, 0, &c, 35.0, true) == kSoftPumpFloor);
+        CHECK(SoftwareDuty(kModeCurve, 0, &c, 45.0, true) == 80);
+        CHECK(SoftwareDuty(kModeCurve, 0, &c, std::nullopt, false) == 100);
+        CHECK(SoftwareDuty(kModeCurve, 0, &c, 120.0, false) == 100);
+        CHECK(SoftwareDuty(kModeCurve, 0, nullptr, 35.0, false) == 100);
+        CHECK(SoftwareDuty(kModeFixed, 30, nullptr, std::nullopt, false) == 30);
+        CHECK(SoftwareDuty(kModeFixed, 30, nullptr, 35.0, true) == kSoftPumpFloor);
+        CHECK(SoftwareDuty(0x07, 30, &c, 35.0, false) == 100);
+    }
     if (failures) {
         std::printf("%d failed\n", failures);
         return 1;

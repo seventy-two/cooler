@@ -37,6 +37,9 @@ public:
     }
     std::optional<Bytes> ReadEndpoint(const Endpoint& e);
     bool WriteEndpoint(const Endpoint& e, const Bytes& data);
+    // WriteEndpointBlind writes without reading first, for the write-only
+    // software-mode endpoints (colours, speeds now).
+    bool WriteEndpointBlind(const Endpoint& e, const Bytes& data);
 
 private:
     bool writePacket(const Packet& p);

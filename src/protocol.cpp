@@ -203,6 +203,49 @@ std::string Problem(const Curve& c, bool pump) {
     return "";
 }
 
+std::vector<int> ParseLedCounts(const Bytes& p) {
+    std::vector<int> out;
+    if (p.empty()) return out;
+    for (size_t i = 0; i < p[0] && 1 + i * 4 + 3 < p.size(); i++) {
+        size_t at = 1 + i * 4;
+        out.push_back(u16(p, at) == 2 ? u16(p, at + 2) : 0);
+    }
+    return out;
+}
+
+Bytes EncodeSpeedsNow(const std::vector<std::pair<int, int>>& duties) {
+    Bytes out{uint8_t(duties.size())};
+    for (auto [ch, duty] : duties) {
+        out.push_back(uint8_t(ch));
+        out.push_back(0);
+        out.push_back(uint8_t(std::clamp(duty, 0, 100)));
+        out.push_back(0);
+    }
+    return out;
+}
+
+Bytes ColourFrame(uint8_t r, uint8_t g, uint8_t b, int brightness, int leds) {
+    const int k = std::clamp(brightness, 0, 100);
+    auto scale = [k](uint8_t v) { return uint8_t((v * k + 50) / 100); };
+    Bytes out;
+    out.reserve(size_t(leds) * 3);
+    for (int i = 0; i < leds; i++) {
+        out.push_back(scale(r));
+        out.push_back(scale(g));
+        out.push_back(scale(b));
+    }
+    return out;
+}
+
+int SoftwareDuty(uint8_t mode, int fixed, const Curve* curve, std::optional<double> liquid, bool pump) {
+    int duty = 100;
+    if (mode == kModeFixed && fixed >= 0) duty = fixed;
+    else if (mode == kModeCurve && curve && !curve->points.empty() && liquid && *liquid >= 5 && *liquid <= 80)
+        duty = int(std::lround(DutyAt(*curve, *liquid)));
+    duty = std::clamp(duty, 0, 100);
+    return pump ? std::max(duty, kSoftPumpFloor) : duty;
+}
+
 double DutyAt(const Curve& c, double temp) {
     if (c.points.empty()) return 0;
     if (temp <= c.points.front().temp) return c.points.front().duty;

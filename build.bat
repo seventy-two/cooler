@@ -23,7 +23,7 @@ build\tests.exe || exit /b 1
 
 echo Building cooler.exe...
 rc /nologo /fo build\app.res src\app.rc || exit /b 1
-cl %CXXFLAGS% /Fobuild\obj\ /Fe:build\cooler.exe src\main.cpp src\app.cpp src\controller.cpp src\hid.cpp src\protocol.cpp third_party\imgui\imgui*.cpp third_party\imgui\backends\imgui_impl_dx11.cpp third_party\imgui\backends\imgui_impl_win32.cpp build\app.res ^
+cl %CXXFLAGS% /Fobuild\obj\ /Fe:build\cooler.exe src\main.cpp src\app.cpp src\controller.cpp src\driver.cpp src\hid.cpp src\protocol.cpp third_party\imgui\imgui*.cpp third_party\imgui\backends\imgui_impl_dx11.cpp third_party\imgui\backends\imgui_impl_win32.cpp build\app.res ^
     /link /SUBSYSTEM:WINDOWS d3d11.lib dxgi.lib d3dcompiler.lib dwmapi.lib shell32.lib ole32.lib user32.lib gdi32.lib advapi32.lib hid.lib setupapi.lib > build\build.log 2>&1 || (type build\build.log & exit /b 1)
 findstr /i /c:"warning" build\build.log
 echo Built build\cooler.exe

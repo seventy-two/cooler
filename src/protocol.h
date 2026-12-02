@@ -45,6 +45,10 @@ const Endpoint kTemps = {{0x21}, {0x10, 0x00}};
 const Endpoint kModes = {{0x60, 0x6d}, {0x03, 0x00}};   // saved: each channel's mode
 const Endpoint kFixed = {{0x61, 0x6d}, {0x04, 0x00}};   // saved: fixed percentages
 const Endpoint kCurves = {{0x62, 0x6d}, {0x05, 0x00}};  // saved: curves
+// Software mode only (OpenRGB, OpenLinkHub, FanControl.CorsairLink):
+const Endpoint kLedCounts = {{0x20}, {0x0f, 0x00}};  // LEDs per channel
+const Endpoint kColours = {{0x22}, {0x12, 0x00}};    // R, G, B per LED
+const Endpoint kSpeedsNow = {{0x18}, {0x07, 0x00}};  // duty per channel, now
 }  // namespace ep
 
 // Channel 0 is the pump on coolers; fans are 1-6.
@@ -112,6 +116,32 @@ std::string Problem(const Curve& c, bool pump);
 // DutyAt reads a curve at a temperature, straight lines between points (as
 // the controller does), flat beyond the ends.
 double DutyAt(const Curve& c, double temp);
+
+// Software mode. The controller runs nothing of its own while the host is
+// in charge (its saved curves sit unused until hardware mode), so cooler
+// runs the curves itself and sends the lights. If the host goes quiet the
+// controller goes back to hardware mode by itself after some seconds.
+
+// The most LEDs a Commander Core takes: a 29-LED pump head and six 34-LED
+// (QL) fans. A frame this long covers whatever is plugged in.
+constexpr int kMaxLeds = 29 + 6 * 34;
+// The pump is never run slower than this by cooler in software mode
+// (SignalRGB's floor: lower can trip newer firmware's failsafe).
+constexpr int kSoftPumpFloor = 60;
+
+// ParseLedCounts reads endpoint 0x20: LEDs per channel, 0 when nothing.
+std::vector<int> ParseLedCounts(const Bytes& p);
+
+// EncodeSpeedsNow sets each listed channel's duty (percent) right away.
+Bytes EncodeSpeedsNow(const std::vector<std::pair<int, int>>& duties);
+
+// ColourFrame is `leds` LEDs of one colour, scaled by brightness (0-100).
+Bytes ColourFrame(uint8_t r, uint8_t g, uint8_t b, int brightness, int leds = kMaxLeds);
+
+// SoftwareDuty is what a channel should run at now, as the controller
+// would in hardware mode: its saved mode (fixed or curve) at this liquid
+// temperature. Anything doubtful (no temperature, an unknown mode) is 100%.
+int SoftwareDuty(uint8_t mode, int fixed, const Curve* curve, std::optional<double> liquid, bool pump);
 
 struct Preset {
     const char* name;

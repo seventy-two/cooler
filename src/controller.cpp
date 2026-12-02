@@ -26,7 +26,9 @@ struct Session {
     }
 };
 
-bool readAll(Link& link, Reading& r) {
+}  // namespace
+
+bool ReadAll(Link& link, Reading& r) {
     Packet fw;
     if (link.Send(cmd::kFirmware, {}, fw)) r.firmware = FirmwareText(fw);
     auto conn = link.ReadEndpoint(ep::kConnected);
@@ -57,8 +59,6 @@ bool readAll(Link& link, Reading& r) {
     return true;
 }
 
-}  // namespace
-
 Reading Read() {
     Reading r;
     if (IcueRunning()) {
@@ -82,23 +82,27 @@ Reading Read() {
         r.error = link.Error();
         return r;
     }
-    readAll(link, r);
+    ReadAll(link, r);
     return r;
 }
 
-std::string Apply(const Curve& pumpIn, const Curve& fansIn, Reading& after) {
+std::string Apply(const Curve& pump, const Curve& fans, Reading& after) {
     if (IcueRunning()) return "iCUE is running. Close it first.";
-    Curve pump = Sanitise(pumpIn, true), fans = Sanitise(fansIn, false);
-    if (auto p = Problem(pump, true); !p.empty()) return "The pump curve " + p;
-    if (auto p = Problem(fans, false); !p.empty()) return "The fan curve " + p;
     auto found = FindCoolers();
     if (found.empty()) return "No Corsair Commander Core found.";
     Link link(found[0].path);
     if (!link.Open()) return link.Error();
+    Session s(link);
+    if (!s.woke) return link.Error();
+    return ApplyOn(link, found[0], pump, fans, after);
+}
+
+std::string ApplyOn(Link& link, const HidInfo& info, const Curve& pumpIn, const Curve& fansIn, Reading& after) {
+    Curve pump = Sanitise(pumpIn, true), fans = Sanitise(fansIn, false);
+    if (auto p = Problem(pump, true); !p.empty()) return "The pump curve " + p;
+    if (auto p = Problem(fans, false); !p.empty()) return "The fan curve " + p;
     std::string err;
     {
-        Session s(link);
-        if (!s.woke) return link.Error();
         auto connNow = link.ReadEndpoint(ep::kConnected);
         auto modesNow = link.ReadEndpoint(ep::kModes);
         auto curvesNow = link.ReadEndpoint(ep::kCurves);
@@ -106,7 +110,7 @@ std::string Apply(const Curve& pumpIn, const Curve& fansIn, Reading& after) {
         auto modes = ParseModes(*modesNow);
         auto curves = ParseCurves(*curvesNow);
         if (modes.empty() || !curves || curves->size() != modes.size()) return "The saved settings didn't look as expected, so nothing was changed.";
-        const bool hasPump = found[0].hasPump;
+        const bool hasPump = info.hasPump;
         auto connected = ParseConnected(*connNow);
         // Only what's plugged in: empty ports keep whatever they had.
         for (size_t ch = 0; ch < modes.size(); ch++) {
@@ -119,9 +123,9 @@ std::string Apply(const Curve& pumpIn, const Curve& fansIn, Reading& after) {
         // old curve.
         if (!link.WriteEndpoint(ep::kCurves, EncodeCurves(*curves))) err = "Writing the curves failed: " + link.Error();
         else if (!link.WriteEndpoint(ep::kModes, EncodeModes(modes))) err = "Writing the modes failed: " + link.Error();
-        after.name = found[0].name;
+        after.name = info.name;
         after.hasPump = hasPump;
-        readAll(link, after);
+        ReadAll(link, after);
     }
     if (!err.empty()) return err;
     if (!after.ok) return "Saved, but reading back failed: " + after.error;

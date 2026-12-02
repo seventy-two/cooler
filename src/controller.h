@@ -25,6 +25,12 @@ struct Reading {
     std::string raw;                      // hex of each endpoint, for -dump
 };
 
+// ReadAll reads everything over a link already in software mode.
+bool ReadAll(Link& link, Reading& r);
+
+// ApplyOn is Apply over a link already in software mode.
+std::string ApplyOn(Link& link, const HidInfo& info, const Curve& pump, const Curve& fans, Reading& after);
+
 // Read opens the first controller found and reads everything.
 Reading Read();
 

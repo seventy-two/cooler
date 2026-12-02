@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "controller.h"
+#include "driver.h"
 #include "imgui.h"
 
 namespace cooler {
@@ -29,6 +30,12 @@ public:
     void ReloadFonts();
     bool Busy() const { return job_.valid(); }
 
+    // The lights: while they're on cooler keeps running (in the tray) and
+    // starts with Windows, as the controller only lights up while it's fed.
+    bool LightsOn() const { return lights_.on; }
+    std::string TrayTip() const;
+    void Resumed();  // after sleep: pick the controller up again
+
     bool Place(RECT& r) const;
     void SavePlace(const RECT& r);
 
@@ -45,6 +52,8 @@ private:
     void drawTitle(float width);
     void drawStatus(float width);
     void drawPresets(float width);
+    void drawLights(float width);
+    void setLights(const Lights& l);
     void drawCurve(const char* id, const char* title, Curve& c, const Curve* saved, bool pump, float w, float h);
     bool chip(const char* label, bool on, float minW = 0);
     bool iconButton(const char* icon, const char* tip, bool danger = false);
@@ -54,6 +63,9 @@ private:
 
     HWND hwnd_;
     std::function<void()> wake_;
+    std::unique_ptr<Driver> driver_;
+    Lights lights_;
+    DriveStatus drive_;
     std::future<Job> job_;
     ULONGLONG rereadAt_ = 0;  // a second look after saving, once speeds settle
     bool icue_ = false;

@@ -66,6 +66,24 @@ Curve asCurve(const Reading& r, size_t ch, bool pump, std::string& note) {
     return Curve{0, {{25, f}, {49, f}, {50, 100}}};
 }
 
+// The colours offered for the lights; the last is the accent.
+const unsigned kSwatches[] = {0xFFFFFF, 0xFF2020, 0xFF7000, 0xFFC000, 0x20E060, 0x00D0FF, 0x2050FF, 0xA78BFA, 0xFF40B0};
+
+// startWithWindows adds or removes cooler from the user's Run key, so the
+// lights come back after a restart.
+void startWithWindows(bool on) {
+    if (GetEnvironmentVariableW(L"COOLER_TEST", nullptr, 0)) return;  // test runs leave Windows alone
+    const wchar_t* key = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    if (!on) {
+        RegDeleteKeyValueW(HKEY_CURRENT_USER, key, L"cooler");
+        return;
+    }
+    wchar_t exe[MAX_PATH];
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring cmd = L"\"" + std::wstring(exe) + L"\" -tray";
+    RegSetKeyValueW(HKEY_CURRENT_USER, key, L"cooler", REG_SZ, cmd.c_str(), DWORD((cmd.size() + 1) * sizeof(wchar_t)));
+}
+
 std::string timeText(const SYSTEMTIME& t) {
     char buf[16];
     std::snprintf(buf, sizeof(buf), "%02d:%02d", t.wHour, t.wMinute);
@@ -79,9 +97,14 @@ App::App(HWND hwnd, std::function<void()> wake) : hwnd_(hwnd), wake_(std::move(w
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &p)))
         dir_ = (std::filesystem::path(p) / "cooler").u8string();
     CoTaskMemFree(p);
+    // COOLER_DIR: settings somewhere else (test runs).
+    if (wchar_t d[MAX_PATH]; GetEnvironmentVariableW(L"COOLER_DIR", d, MAX_PATH)) dir_ = std::filesystem::path(d).u8string();
     std::error_code ec;
     std::filesystem::create_directories(std::filesystem::u8path(dir_), ec);
     loadConfig();
+    driver_ = std::make_unique<Driver>(wake_);
+    driver_->SetLights(lights_);
+    startWithWindows(lights_.on);
     const auto& quiet = Presets()[1];
     pump_ = quiet.pump;
     fans_ = quiet.fans;
@@ -90,6 +113,35 @@ App::App(HWND hwnd, std::function<void()> wake) : hwnd_(hwnd), wake_(std::move(w
 
 App::~App() {
     if (job_.valid()) job_.wait();  // never leave a save half done
+    driver_.reset();                // hands the controller back
+}
+
+void App::setLights(const Lights& l) {
+    const bool was = lights_.on;
+    lights_ = l;
+    driver_->SetLights(l);
+    if (l.on != was) startWithWindows(l.on);
+    saveConfig();
+}
+
+void App::Resumed() { driver_->Reconnect(); }
+
+std::string App::TrayTip() const {
+    std::string tip = "cooler";
+    if (drive_.driving && drive_.liquid) {
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), ": liquid %.1f%s", *drive_.liquid, kDeg);
+        tip += buf;
+        if (!drive_.duty.empty() && drive_.duty[0] >= 0) tip += ", pump " + std::to_string(drive_.duty[0]) + "%";
+        for (size_t ch = 1; ch < drive_.duty.size(); ch++)
+            if (drive_.duty[ch] >= 0) {
+                tip += ", fans " + std::to_string(drive_.duty[ch]) + "%";
+                break;
+            }
+    } else if (!drive_.note.empty()) {
+        tip += ": " + drive_.note;
+    }
+    return tip.size() > 120 ? tip.substr(0, 120) : tip;
 }
 
 void App::loadConfig() {
@@ -102,6 +154,15 @@ void App::loadConfig() {
             place_ = RECT{w.value("x", 0), w.value("y", 0), w.value("x", 0) + w.value("w", 0), w.value("y", 0) + w.value("h", 0)};
             placed_ = place_.right > place_.left && place_.bottom > place_.top;
         }
+        if (j.contains("lights")) {
+            auto l = j["lights"];
+            lights_.on = l.value("on", false);
+            unsigned c = std::stoul(l.value("colour", std::string("A78BFA")), nullptr, 16);
+            lights_.r = (c >> 16) & 0xFF;
+            lights_.g = (c >> 8) & 0xFF;
+            lights_.b = c & 0xFF;
+            lights_.brightness = std::clamp(l.value("brightness", 100), 0, 100);
+        }
     } catch (...) {
     }
 }
@@ -110,6 +171,9 @@ void App::saveConfig() {
     nlohmann::json j;
     if (placed_)
         j["window"] = {{"x", place_.left}, {"y", place_.top}, {"w", place_.right - place_.left}, {"h", place_.bottom - place_.top}};
+    char colour[8];
+    std::snprintf(colour, sizeof(colour), "%02X%02X%02X", lights_.r, lights_.g, lights_.b);
+    j["lights"] = {{"on", lights_.on}, {"colour", colour}, {"brightness", lights_.brightness}};
     std::ofstream out(std::filesystem::u8path(dir_) / "config.json");
     out << j.dump(2) << "\n";
 }
@@ -129,9 +193,10 @@ void App::SavePlace(const RECT& r) {
 void App::startRead() {
     if (job_.valid()) return;
     auto wake = wake_;
-    job_ = std::async(std::launch::async, [wake] {
+    auto f = std::make_shared<std::future<Reading>>(driver_->Read());
+    job_ = std::async(std::launch::async, [wake, f] {
         Job j;
-        j.reading = Read();
+        j.reading = f->get();
         wake();
         return j;
     });
@@ -143,10 +208,13 @@ void App::startSave() {
     auto wake = wake_;
     message_ = "Saving\xE2\x80\xA6";
     messageBad_ = false;
-    job_ = std::async(std::launch::async, [wake, pump, fans] {
+    auto f = std::make_shared<std::future<std::pair<std::string, Reading>>>(driver_->Apply(pump, fans));
+    job_ = std::async(std::launch::async, [wake, f] {
         Job j;
         j.save = true;
-        j.error = Apply(pump, fans, j.reading);
+        auto [err, after] = f->get();
+        j.error = err;
+        j.reading = after;
         wake();
         return j;
     });
@@ -203,6 +271,12 @@ void App::Pump() {
         } else {
             took(j.reading);
         }
+    }
+    drive_ = driver_->Status();
+    if (drive_.driving && reading_.ok) {
+        // Live, from the driver's ticks: no need to read (and blink) again.
+        if (!drive_.rpm.empty()) reading_.rpm = drive_.rpm;
+        if (drive_.liquid) reading_.liquid = drive_.liquid;
     }
     if (GetTickCount64() >= icueAt_) {
         icueAt_ = GetTickCount64() + 3000;
@@ -345,7 +419,7 @@ void App::Frame() {
         ImGui::Dummy(ImVec2(0, 6 * k));
         const bool side = width >= 760 * k;
         const float gw = side ? (width - 12 * k) / 2 : width;
-        const float gh = std::clamp((io.DisplaySize.y - ImGui::GetCursorScreenPos().y - 110 * k) / (side ? 1 : 2), 200 * k, 420 * k);
+        const float gh = std::clamp((io.DisplaySize.y - ImGui::GetCursorScreenPos().y - 175 * k) / (side ? 1 : 2), 200 * k, 420 * k);
         drawCurve("pump", "PUMP", pump_, &savedPump_, true, gw, gh);
         if (side) ImGui::SameLine(0, 12 * k);
         drawCurve("fans", "FANS", fans_, &savedFans_, false, gw, gh);
@@ -379,6 +453,10 @@ void App::Frame() {
         ImGui::PopTextWrapPos();
         ImGui::PopFont();
     }
+    if (read_) {
+        ImGui::Dummy(ImVec2(0, 10 * k));
+        drawLights(width);
+    }
     ImGui::EndGroup();
     ImGui::Dummy(ImVec2(0, 8 * k));
     ImGui::EndChild();
@@ -403,7 +481,9 @@ void App::drawTitle(float width) {
     ImGui::PopFont();
 
     ImGui::SetCursorPos(ImVec2(width - 3 * 30 * k - 6 * k, 6 * k));
-    if (iconButton(icon::Refresh, "Read the cooler again (F5). Its lights blink once each time.")) startRead();
+    if (iconButton(icon::Refresh, drive_.driving ? "Read the cooler again (F5)."
+                                                 : "Read the cooler again (F5). Its lights blink once each time."))
+        startRead();
     ImGui::SameLine(0, 0);
     if (iconButton(icon::Minimise, "Minimise")) ShowWindow(hwnd_, SW_MINIMIZE);
     ImGui::SameLine(0, 0);
@@ -466,7 +546,8 @@ void App::drawStatus(float width) {
         }
 
         ImGui::PushFont(small_);
-        std::string facts = r.name + "   \xC2\xB7   firmware " + r.firmware + "   \xC2\xB7   read at " + timeText(readAt_);
+        std::string facts = r.name + "   \xC2\xB7   firmware " + r.firmware + "   \xC2\xB7   " +
+                            (drive_.driving ? std::string("live") : "read at " + timeText(readAt_));
         ImGui::TextColored(p.muted, "%s", facts.c_str());
         if (!savedNote_.empty()) {
             ImGui::PushTextWrapPos(top.x + width - pad);
@@ -521,6 +602,106 @@ void App::drawPresets(float width) {
     // nothing after it pulls the gap below onto this line, so the graphs
     // jumped up and down as the mouse came and went.
     ImGui::TextColored(p.muted, "%s", hovered ? hovered->about : "");
+    ImGui::PopTextWrapPos();
+    ImGui::PopFont();
+}
+
+// drawLights is the lights row: off (the controller's own lighting) or on
+// in one colour, and what that means for the curves.
+void App::drawLights(float width) {
+    const Palette& p = *pal;
+    const float k = scale_;
+    Lights l = lights_;
+    bool changed = false;
+    ImGui::PushFont(label_);
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextColored(p.muted, "LIGHTS");
+    ImGui::PopFont();
+    ImGui::SameLine(0, 12 * k);
+    if (chip("Off", !l.on, 64 * k)) l.on = false, changed = true;
+    ImGui::SameLine(0, 4 * k);
+    if (chip("On", l.on, 64 * k)) l.on = true, changed = true;
+
+    // Swatches, then a custom colour, then brightness.
+    const float sw = ImGui::GetFrameHeight();
+    const unsigned now = (unsigned(l.r) << 16) | (unsigned(l.g) << 8) | l.b;
+    bool custom = true;
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    auto swatch = [&](const char* id, unsigned rgb, bool selected) {
+        ImGui::SameLine(0, 4 * k);
+        bool pressed = ImGui::InvisibleButton(id, ImVec2(sw, sw));
+        ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
+        float pad = selected ? 3 * k : 0;
+        if (selected) dl->AddRect(a, b, col(p.text), 0, 0, 1.5f * k);
+        dl->AddRectFilled(ImVec2(a.x + pad, a.y + pad), ImVec2(b.x - pad, b.y - pad), col(hex(rgb), l.on ? 1.0f : 0.45f));
+        if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        return pressed;
+    };
+    ImGui::SameLine(0, 12 * k);
+    ImGui::Dummy(ImVec2(0, 0));
+    for (unsigned rgb : kSwatches) {
+        char id[16];
+        std::snprintf(id, sizeof(id), "##sw%06X", rgb);
+        if (rgb == now) custom = false;
+        if (swatch(id, rgb, rgb == now)) {
+            l.r = (rgb >> 16) & 0xFF, l.g = (rgb >> 8) & 0xFF, l.b = rgb & 0xFF;
+            l.on = changed = true;
+        }
+    }
+    ImGui::SameLine(0, 4 * k);
+    ImGui::PushStyleColor(ImGuiCol_Button, custom ? p.accent : p.frame);
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, custom ? p.accent : p.hover);
+    ImGui::PushStyleColor(ImGuiCol_Text, custom ? p.accentText : p.text);
+    if (ImGui::Button("Other\xE2\x80\xA6")) ImGui::OpenPopup("colour");
+    ImGui::PopStyleColor(3);
+    if (ImGui::BeginPopup("colour")) {
+        float c[3] = {l.r / 255.0f, l.g / 255.0f, l.b / 255.0f};
+        ImGui::SetNextItemWidth(220 * k);
+        if (ImGui::ColorPicker3("##pick", c, ImGuiColorEditFlags_NoSidePreview | ImGuiColorEditFlags_DisplayHex)) {
+            l.r = uint8_t(std::lround(c[0] * 255)), l.g = uint8_t(std::lround(c[1] * 255)), l.b = uint8_t(std::lround(c[2] * 255));
+            l.on = changed = true;
+        }
+        ImGui::EndPopup();
+    }
+    ImGui::SameLine(0, 16 * k);
+    ImGui::PushFont(small_);
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextColored(p.muted, "Brightness");
+    ImGui::PopFont();
+    ImGui::SameLine(0, 8 * k);
+    ImGui::SetNextItemWidth(std::max(80 * k, std::min(180 * k, width - (ImGui::GetCursorPosX() - ImGui::GetStyle().ItemSpacing.x))));
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, p.frame);
+    ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, p.hover);
+    ImGui::PushStyleColor(ImGuiCol_FrameBgActive, p.hover);
+    ImGui::PushStyleColor(ImGuiCol_SliderGrab, p.accent);
+    ImGui::PushStyleColor(ImGuiCol_SliderGrabActive, p.accent);
+    if (ImGui::SliderInt("##bright", &l.brightness, 0, 100, "%d%%")) changed = true;
+    ImGui::PopStyleColor(5);
+    if (changed) setLights(l);
+
+    // What it means.
+    ImGui::PushFont(small_);
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + width);
+    if (!lights_.on) {
+        ImGui::TextColored(p.muted, "Off: the controller shows its own saved lighting and runs its saved curves by itself.");
+    } else if (!drive_.note.empty()) {
+        ImGui::TextColored(p.warn, "%s", drive_.note.c_str());
+    } else if (drive_.driving) {
+        std::string what = "On: cooler is lighting the fans and running the saved curves itself";
+        if (!drive_.duty.empty() && drive_.duty[0] >= 0) {
+            what += " (pump " + std::to_string(drive_.duty[0]) + "%";
+            for (size_t ch = 1; ch < drive_.duty.size(); ch++)
+                if (drive_.duty[ch] >= 0) {
+                    what += ", fans " + std::to_string(drive_.duty[ch]) + "%";
+                    break;
+                }
+            what += ")";
+        }
+        what += ". It stays in the tray and starts with Windows; quit it from the tray and the controller takes over again.";
+        ImGui::TextColored(p.muted, "%s", what.c_str());
+    } else {
+        ImGui::TextColored(p.muted, "Taking over the controller\xE2\x80\xA6");
+    }
     ImGui::PopTextWrapPos();
     ImGui::PopFont();
 }

@@ -15,6 +15,7 @@
 #include <shellapi.h>
 
 #include "app.h"
+#include "driver.h"
 #include "imgui.h"
 #include "imgui_impl_dx11.h"
 #include "imgui_impl_win32.h"
@@ -25,6 +26,15 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg
 namespace {
 
 constexpr UINT WM_APP_WAKE = WM_APP + 1;
+constexpr UINT WM_APP_TRAY = WM_APP + 2;
+constexpr UINT kTrayOpen = 1, kTrayQuit = 2;
+UINT msgShow = 0;            // a second start asks the first to show itself
+UINT msgTaskbarCreated = 0;  // Explorer restarted: add the tray icon again
+bool trayShown = false;
+// -test <seconds>: for screenshots while the user plays. Never activates
+// (or takes the foreground from) anything, no tray, quits by itself.
+bool testMode = false;
+std::wstring trayTip;
 const wchar_t* kClassName = L"cooler";
 
 ID3D11Device* device = nullptr;
@@ -119,6 +129,51 @@ void applyTheme() {
     if (app) app->SetDark(dark);
 }
 
+void showWindow() {
+    ShowWindow(hwnd, IsIconic(hwnd) ? SW_RESTORE : SW_SHOW);
+    SetForegroundWindow(hwnd);
+}
+
+// syncTray shows the tray icon while the lights are on (cooler then stays
+// running with its window closed) and keeps its tooltip current.
+void syncTray(bool force = false) {
+    const bool want = app && app->LightsOn() && !testMode;
+    NOTIFYICONDATAW nid{sizeof(nid)};
+    nid.hWnd = hwnd;
+    nid.uID = 1;
+    if (!want) {
+        if (trayShown) Shell_NotifyIconW(NIM_DELETE, &nid);
+        trayShown = false;
+        return;
+    }
+    std::string tip8 = app->TrayTip();
+    std::wstring tip(tip8.size() + 1, L'\0');
+    tip.resize(MultiByteToWideChar(CP_UTF8, 0, tip8.c_str(), int(tip8.size()), tip.data(), int(tip.size())));
+    if (trayShown && !force && tip == trayTip) return;
+    nid.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
+    nid.uCallbackMessage = WM_APP_TRAY;
+    nid.hIcon = (HICON)GetClassLongPtrW(hwnd, GCLP_HICONSM);
+    wcsncpy_s(nid.szTip, tip.c_str(), _TRUNCATE);
+    if (!trayShown || force) trayShown = Shell_NotifyIconW(NIM_ADD, &nid) || Shell_NotifyIconW(NIM_MODIFY, &nid);
+    else Shell_NotifyIconW(NIM_MODIFY, &nid);
+    trayTip = tip;
+}
+
+void trayMenu() {
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING, kTrayOpen, L"Open cooler");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, kTrayQuit, L"Quit (the controller takes over)");
+    SetMenuDefaultItem(m, kTrayOpen, FALSE);
+    POINT pt;
+    GetCursorPos(&pt);
+    SetForegroundWindow(hwnd);  // or the menu won't close when clicking away
+    UINT pick = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, nullptr);
+    DestroyMenu(m);
+    if (pick == kTrayOpen) showWindow();
+    if (pick == kTrayQuit) DestroyWindow(hwnd);
+}
+
 // hitTest: a band inside the edges resizes (there's no frame), and the
 // title bar's empty space drags the window.
 LRESULT hitTest(HWND h, LPARAM lParam) {
@@ -196,7 +251,55 @@ LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_SETTINGCHANGE:
         if (lParam && wcscmp(reinterpret_cast<const wchar_t*>(lParam), L"ImmersiveColorSet") == 0) applyTheme();
         return 0;
-    case WM_DESTROY: PostQuitMessage(0); return 0;
+    case WM_CLOSE:
+        // With the lights on, closing only hides: cooler keeps feeding the
+        // controller from the tray.
+        if (app && app->LightsOn() && !testMode) {
+            ShowWindow(h, SW_HIDE);
+            return 0;
+        }
+        DestroyWindow(h);
+        return 0;
+    case WM_TIMER:
+        if (testMode && wParam == 1) {
+            SetWindowPos(h, nullptr, 0, 0, 0, 0, SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
+            DestroyWindow(h);
+        }
+        return 0;
+    case WM_APP_TRAY:
+        switch (LOWORD(lParam)) {
+        case WM_LBUTTONUP:
+        case NIN_SELECT:
+        case NIN_KEYSELECT: showWindow(); break;
+        case WM_RBUTTONUP:
+        case WM_CONTEXTMENU: trayMenu(); break;
+        }
+        return 0;
+    case WM_POWERBROADCAST:
+        if (wParam == PBT_APMRESUMEAUTOMATIC && app) app->Resumed();
+        return TRUE;
+    case WM_ENDSESSION:
+        // Windows is shutting down: hand the controller back now.
+        if (wParam && app) app.reset();
+        return 0;
+    case WM_DESTROY: {
+        NOTIFYICONDATAW nid{sizeof(nid)};
+        nid.hWnd = h;
+        nid.uID = 1;
+        if (trayShown) Shell_NotifyIconW(NIM_DELETE, &nid);
+        trayShown = false;
+        PostQuitMessage(0);
+        return 0;
+    }
+    }
+    if (msg == msgShow && msgShow) {
+        showWindow();
+        return 0;
+    }
+    if (msg == msgTaskbarCreated && msgTaskbarCreated) {
+        trayShown = false;
+        syncTray(true);
+        return 0;
     }
     return DefWindowProcW(h, msg, wParam, lParam);
 }
@@ -239,6 +342,38 @@ int applyPreset(const std::wstring& name, const wchar_t* outPath) {
     return 1;
 }
 
+// drive runs the driver headless for a while with the lights on, logging
+// every tick: -drive <seconds> <log> <rrggbb> [fan duty] [abandon].
+// "abandon" stops without handing back, as a crash would, to check the
+// controller takes over again by itself.
+int drive(int argc, wchar_t** argv) {
+    FILE* f = _wfopen(argv[3], L"w");
+    if (!f) return 1;
+    const int seconds = _wtoi(argv[2]);
+    unsigned rgb = wcstoul(argv[4], nullptr, 16);
+    int fan = argc >= 6 ? _wtoi(argv[5]) : -1;
+    bool abandon = argc >= 7 && _wcsicmp(argv[6], L"abandon") == 0;
+    const auto t0 = GetTickCount64();
+    {
+        cooler::Driver d({}, [f, t0](const std::string& line) {
+            fprintf(f, "%6.1f %s\n", (GetTickCount64() - t0) / 1000.0, line.c_str());
+            fflush(f);
+        });
+        d.SetTestFanDuty(fan);
+        cooler::Lights l;
+        l.on = true;
+        l.r = (rgb >> 16) & 0xff;
+        l.g = (rgb >> 8) & 0xff;
+        l.b = rgb & 0xff;
+        d.SetLights(l);
+        Sleep(DWORD(seconds) * 1000);
+        if (abandon) d.Abandon();
+    }
+    fprintf(f, "%6.1f done\n", (GetTickCount64() - t0) / 1000.0);
+    fclose(f);
+    return 0;
+}
+
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdLine, int) {
@@ -246,12 +381,21 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdLine, int) {
     wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argc >= 3 && wcscmp(argv[1], L"-dump") == 0) return dump(argv[2]);
     if (argc >= 4 && wcscmp(argv[1], L"-apply") == 0) return applyPreset(argv[2], argv[3]);
-    // One at a time: a second start brings the first forward.
-    HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Local\\cooler");
+    if (argc >= 5 && wcscmp(argv[1], L"-drive") == 0) return drive(argc, argv);
+    // -tray: started with Windows; stay hidden in the tray.
+    const bool tray = argc >= 2 && wcscmp(argv[1], L"-tray") == 0;
+    testMode = argc >= 3 && wcscmp(argv[1], L"-test") == 0;
+    const UINT testSeconds = testMode ? UINT(_wtoi(argv[2])) : 0;
+    if (testMode) SetEnvironmentVariableW(L"COOLER_TEST", L"1");
+    msgShow = RegisterWindowMessageW(L"cooler-show");
+    msgTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+    // One at a time: a second start brings the first forward (unless it's
+    // the start with Windows, which has nothing to show).
+    HANDLE mutex = CreateMutexW(nullptr, TRUE, testMode ? L"Local\\cooler-test" : L"Local\\cooler");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        if (HWND other = FindWindowW(kClassName, nullptr)) {
-            if (IsIconic(other)) ShowWindow(other, SW_RESTORE);
-            SetForegroundWindow(other);
+        if (HWND other = FindWindowW(kClassName, nullptr); other && !tray) {
+            AllowSetForegroundWindow(ASFW_ANY);
+            PostMessageW(other, msgShow, 0, 0);
         }
         return 0;
     }
@@ -275,10 +419,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdLine, int) {
     GetMonitorInfoW(MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY), &mi);
     int w = int(980 * scale), h = int(700 * scale);
     int x = (mi.rcWork.left + mi.rcWork.right - w) / 2, y = (mi.rcWork.top + mi.rcWork.bottom - h) / 2;
-    hwnd = CreateWindowExW(0, kClassName, L"cooler", WS_OVERLAPPEDWINDOW, x, y, w, h, nullptr, nullptr, instance, nullptr);
+    hwnd = CreateWindowExW(testMode ? WS_EX_NOACTIVATE : 0, kClassName, L"cooler", WS_OVERLAPPEDWINDOW, x, y, w, h, nullptr, nullptr, instance, nullptr);
     MARGINS margins{0, 0, 0, 1};
     DwmExtendFrameIntoClientArea(hwnd, &margins);
-    SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
+    SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     if (!createDevice()) {
         MessageBoxW(nullptr, L"Couldn't start Direct3D 11.", L"cooler", MB_ICONERROR);
         return 1;
@@ -298,8 +442,18 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdLine, int) {
     if (app->Place(placed))
         SetWindowPos(hwnd, nullptr, placed.left, placed.top, placed.right - placed.left, placed.bottom - placed.top,
                      SWP_NOZORDER | SWP_NOACTIVATE);
-    ShowWindow(hwnd, SW_SHOW);
-    UpdateWindow(hwnd);
+    if (tray && !app->LightsOn()) {
+        // Started with Windows but the lights are off now: nothing to do.
+        app.reset();
+        DestroyWindow(hwnd);
+    } else if (testMode) {
+        SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        SetTimer(hwnd, 1, testSeconds * 1000, nullptr);
+    } else if (!tray) {
+        ShowWindow(hwnd, SW_SHOW);
+        UpdateWindow(hwnd);
+    }
+    syncTray();
 
     // Draw on input and when the worker has news; otherwise sleep (a
     // second at a time, for the re-read after saving).
@@ -315,8 +469,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdLine, int) {
             DispatchMessageW(&msg);
             framesWanted = 2;
         }
-        if (!running) break;
+        if (!running || !app) break;
         app->Pump();
+        syncTray();
         // Frames asked for while nothing's drawn are dropped, or the zero
         // timeout above would spin the loop until the window came back.
         if (!visible) {

@@ -168,6 +168,10 @@ std::optional<Bytes> Link::ReadEndpoint(const Endpoint& e) {
 bool Link::WriteEndpoint(const Endpoint& e, const Bytes& data) {
     // Read it first: makes sure it's the kind of data expected here.
     if (!ReadEndpoint(e)) return false;
+    return WriteEndpointBlind(e, data);
+}
+
+bool Link::WriteEndpointBlind(const Endpoint& e, const Bytes& data) {
     Send(cmd::kClose, e.id);
     if (!Send(cmd::kOpen, e.id)) return false;
     bool ok = true;
